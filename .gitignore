@@ -1,0 +1,5 @@
+repos/
+coding_tasks/
+.pytech_cache.
+__pycache__/
+dev_module/
