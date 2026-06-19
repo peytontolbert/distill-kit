@@ -13,7 +13,7 @@ from . import (
     DistillConfig,
     build_model,
     TeacherWrapper,
-    distill_step,
+    distill_loss_from_logits,
 )
 from .hf_client import HFClient
 from .weight_transfer import prepare_student_from_hf_llama, summarize_transfer_report
@@ -171,7 +171,7 @@ def train(
     scaler = torch.cuda.amp.GradScaler(enabled=(amp == "fp16"))
     amp_dtype = torch.float16 if amp == "fp16" else (torch.bfloat16 if amp == "bf16" else None)
 
-    kd_cfg = DistillConfig(temperature=kd_temperature)
+    kd_cfg = DistillConfig(temperature=kd_temperature, alpha_kl=1.0, alpha_ce=0.0)
 
     # Optional dataset loader
     loader = None
@@ -220,7 +220,14 @@ def train(
             )
 
             if use_kd and teacher_wrapper is not None:
-                kd_loss, _ = distill_step(student, teacher_wrapper, tokens, targets, kd_cfg)
+                with torch.no_grad():
+                    teacher_logits = teacher_wrapper(tokens)
+                kd_loss, _ = distill_loss_from_logits(
+                    logits[:, :-1, :],
+                    teacher_logits[:, :-1, :].to(logits.device),
+                    targets[:, :-1],
+                    kd_cfg,
+                )
                 total = 0.5 * ce + 0.5 * kd_loss
             else:
                 total = ce

@@ -12,7 +12,7 @@ class HFClient:
 			import torch  # type: ignore
 			from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
 		except Exception as e:
-			raise RuntimeError("transformers/torch not installed: pip install -r requirements.txt") from e
+			raise RuntimeError("transformers/torch not installed: pip install -e .[hf]") from e
 		self.model_id = model_id
 		try:
 			cache_dir = str(get_models_root())
@@ -328,6 +328,16 @@ class HFClient:
 		return self.generate(prompt, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p, top_k=top_k, stop=stop, grammar=grammar)
 
 
+
+
+def _find_repo_root(anchor: Optional[Path] = None) -> Path:
+    start = Path(anchor).expanduser().resolve() if anchor is not None else Path(__file__).resolve()
+    if start.is_file():
+        start = start.parent
+    for path in (start, *start.parents):
+        if (path / ".git").exists() or (path / "pyproject.toml").exists() or (path / "README.md").exists():
+            return path
+    return start
 
 
 def get_models_root(cfg: Optional[dict[str, Any]] = None, anchor: Optional[Path] = None) -> Path:
