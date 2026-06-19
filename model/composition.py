@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -53,12 +54,12 @@ class LayerFactory:
     def create_sequential(self, configs: List[LayerConfig]) -> nn.Sequential:
         has_named = any(cfg.name for cfg in configs)
         if has_named:
-            layers_dict: Dict[str, nn.Module] = {}
+            layers_dict: "OrderedDict[str, nn.Module]" = OrderedDict()
             for cfg in configs:
                 layer = self.create_layer(cfg)
                 name = cfg.name if cfg.name else f"layer_{len(layers_dict)}"
                 layers_dict[name] = layer
-            return nn.Sequential(layers_dict)  # type: ignore[arg-type]
+            return nn.Sequential(layers_dict)
         layers = [self.create_layer(cfg) for cfg in configs]
         return nn.Sequential(*layers)
 

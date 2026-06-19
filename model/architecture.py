@@ -193,9 +193,16 @@ class AdaptiveFFN(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, dim: int, n_heads: int, ffn_multiplier: float, attention_type: str = "mha", adaptive_threshold: int = 1024, mix_gate_init: float = 0.5, use_smart: bool = False, smart_activation: str = "silu", use_gated_residual: bool = False, structured_dropout_p: float = 0.0, use_dynamic_routing_ffn: bool = False, routing_num_paths: int = 2, routing_temperature: float = 1.0, use_adaptive_ffn: bool = False, act_max_layers: int = 3, act_min_layers: int = 1, act_halting_threshold: float = 0.9, norm_type: str = "rms", smart_growth_kwargs: Optional[dict] = None):
         super().__init__()
+        if attention_type not in ("mha", "linear", "adaptive"):
+            raise ValueError(f"Unknown attention_type: {attention_type}")
         self.attention_type = attention_type
+        self.supports_kv_cache = attention_type == "mha"
+        self.linear_attn: Optional[LinearSelfAttention] = None
         if attention_type == "linear":
             self.attn = LinearSelfAttention(dim, n_heads)
+        elif attention_type == "adaptive":
+            self.attn = MultiHeadSelfAttention(dim, n_heads)
+            self.linear_attn = LinearSelfAttention(dim, n_heads)
         else:
             self.attn = MultiHeadSelfAttention(dim, n_heads)
         # FFN or dynamic-routing FFN
@@ -214,8 +221,6 @@ class TransformerBlock(nn.Module):
                 self.ff = AdaptiveFFN(dim, hidden, max_layers=act_max_layers, min_layers=act_min_layers, halting_threshold=act_halting_threshold)
             else:
                 self.ff = FeedForward(dim, ffn_multiplier, use_smart=use_smart, smart_activation=smart_activation, smart_growth_kwargs=smart_growth_kwargs)
-        if attention_type not in ("mha", "linear", "adaptive"):
-            raise ValueError(f"Unknown attention_type: {attention_type}")
         if norm_type == "layer":
             self.attn_norm = nn.LayerNorm(dim)
             self.ffn_norm = nn.LayerNorm(dim)
@@ -231,14 +236,28 @@ class TransformerBlock(nn.Module):
         self.adaptive_threshold = adaptive_threshold
         self.mix_gate = nn.Parameter(torch.tensor([mix_gate_init], dtype=torch.float32), requires_grad=True)
 
+    def _ffn_forward(self, h: torch.Tensor) -> torch.Tensor:
+        h_norm = self.ffn_norm(h)
+        if hasattr(self, "paths") and hasattr(self, "route_proj"):
+            logits = self.route_proj(h_norm) / max(1e-6, self.routing_temperature)
+            probs = torch.softmax(logits, dim=-1)
+            out_sum = torch.zeros_like(h)
+            for i, path in enumerate(self.paths):
+                out_sum = out_sum + probs[..., i:i + 1] * path(h_norm)
+            return out_sum
+
+        ff_out = self.ff(h_norm)
+        if isinstance(ff_out, tuple):
+            ff_out = ff_out[0]
+        return ff_out
+
     def forward(self, x: torch.Tensor, freqs_cis: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
         if self.attention_type == "adaptive" and x.size(1) >= self.adaptive_threshold:
             mha_out = self.attn(self.attn_norm(x), freqs_cis, mask)
-            lin_attn = LinearSelfAttention(self.attn.dim, self.attn.n_heads) if isinstance(self.attn, MultiHeadSelfAttention) else self.attn
-            if isinstance(lin_attn, LinearSelfAttention):
-                lin_out = lin_attn(self.attn_norm(x), freqs_cis, mask)
-            else:
-                lin_out = self.attn(self.attn_norm(x), freqs_cis, mask)
+            lin_attn = self.linear_attn
+            if lin_attn is None:
+                raise RuntimeError("adaptive attention requires a registered linear attention branch")
+            lin_out = lin_attn(self.attn_norm(x), freqs_cis, mask)
             gate = torch.sigmoid(self.mix_gate)
             attn_out = gate * mha_out + (1.0 - gate) * lin_out
         else:
@@ -250,19 +269,7 @@ class TransformerBlock(nn.Module):
         else:
             h = x + residual
 
-        if hasattr(self, "paths") and hasattr(self, "route_proj"):
-            # Dynamic routing among FFN paths
-            logits = self.route_proj(self.ffn_norm(h)) / max(1e-6, self.routing_temperature)
-            probs = torch.softmax(logits, dim=-1)  # [B,L,paths]
-            out_sum = torch.zeros_like(h)
-            for i, path in enumerate(self.paths):
-                path_out = path(self.ffn_norm(h))
-                out_sum = out_sum + probs[..., i:i+1] * path_out
-            ff_out = out_sum
-        else:
-            ff_out = self.ff(self.ffn_norm(h))
-        if isinstance(ff_out, tuple):
-            ff_out = ff_out[0]
+        ff_out = self._ffn_forward(h)
         return h + ff_out
 
     def forward_cached(
@@ -291,9 +298,7 @@ class TransformerBlock(nn.Module):
         else:
             h = x + residual
         # FFN
-        ff_out = self.ff(self.ffn_norm(h)) if getattr(self, "paths", None) is None else self.ffn_norm(h)
-        if isinstance(ff_out, tuple):
-            ff_out = ff_out[0]
+        ff_out = self._ffn_forward(h)
         return h + ff_out, kv
 
 
@@ -364,6 +369,26 @@ class DecoderModel(nn.Module):
         B, T = input_ids.shape
         device = input_ids.device
         generated = [input_ids]
+        use_kv_cache = all(
+            hasattr(layer, "forward_cached") and getattr(layer, "supports_kv_cache", True)
+            for layer in self.layers
+        )
+
+        if not use_kv_cache:
+            for _ in range(max_new_tokens):
+                context = torch.cat(generated, dim=1)
+                logits = self(context)[:, -1, :]
+                if repetition_penalty != 1.0:
+                    for b in range(B):
+                        ids = context[b]
+                        logits[b, ids] = logits[b, ids] / repetition_penalty
+                next_token = self._sample_logits(logits, temperature, top_k, top_p).unsqueeze(1)
+                generated.append(next_token)
+                if eos_token_id is not None and (next_token == eos_token_id).all():
+                    break
+            out = torch.cat(generated, dim=1)
+            return (out, None)
+
         # KV cache per layer: list of (k,v)
         kv_cache = [None] * len(self.layers)
 

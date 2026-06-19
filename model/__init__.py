@@ -30,7 +30,7 @@ from .transformer_encoder import TransformerEncoder, TransformerEncoderLayer, Mu
 from .masking import create_padding_mask, create_causal_mask, combine_masks, get_sequence_lengths
 from .losses import ActionPredictionLoss
 from .weight_transfer import extract_llama_state_dict, init_decoder_from_llama, summarize_transfer_report
-from .distill import TeacherWrapper, distill_step
+from .distill import TeacherWrapper, distill_step, distill_loss_from_logits
 from .checkpoint import save_checkpoint, load_checkpoint, resize_token_embeddings
 from .rnn import RNNModel
 
@@ -69,6 +69,7 @@ __all__ = [
     "summarize_transfer_report",
     "TeacherWrapper",
     "distill_step",
+    "distill_loss_from_logits",
     "save_checkpoint",
     "load_checkpoint",
     "resize_token_embeddings",

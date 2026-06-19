@@ -76,6 +76,7 @@ def build_model(cfg: ModelConfig) -> nn.Module:
                         self.blk = blk
                         self.mem = mem
                         self.griff = griff_ad
+                        self.supports_kv_cache = False
 
                     def forward(self, x, freqs_cis, mask):
                         y = self.blk(x, freqs_cis, mask)

@@ -1,6 +1,6 @@
 import torch
 
-from model import ModelConfig, build_model, TeacherWrapper, DistillConfig, distill_step
+from model import ModelConfig, build_model, TeacherWrapper, DistillConfig, distill_loss_from_logits, distill_step
 
 
 def test_distill_balances_losses():
@@ -20,5 +20,23 @@ def test_distill_balances_losses():
     assert l_ce.requires_grad and l_kd.requires_grad and l_mix.requires_grad
     # Magnitudes should differ across configurations typically
     assert (l_ce - l_kd).abs().item() > 0 or (l_ce - l_mix).abs().item() > 0
+
+
+def test_distill_loss_from_logits_uses_precomputed_logits():
+    torch.manual_seed(0)
+    student_logits = torch.randn(2, 4, 16, requires_grad=True)
+    teacher_logits = torch.randn(2, 4, 16)
+    targets = torch.randint(0, 16, (2, 4))
+
+    loss, metrics = distill_loss_from_logits(
+        student_logits,
+        teacher_logits,
+        targets,
+        DistillConfig(temperature=2.0, alpha_kl=1.0, alpha_ce=0.0),
+    )
+    loss.backward()
+
+    assert student_logits.grad is not None
+    assert set(metrics) == {"loss", "kl", "ce"}
 
 
